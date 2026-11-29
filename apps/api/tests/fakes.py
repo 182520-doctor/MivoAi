@@ -1,14 +1,17 @@
 """Reusable integration fakes implementing the CodexClient contract."""
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
-from app.models.codex import CodexEvent
+from app.modules.conversations.events import CodexEvent
 
 
 class FakeCodexClient:
     def __init__(self) -> None:
         self.running = False
+        self.runtime_signature_value = "test-runtime"
+        self.threads_created = 0
 
     async def start(self) -> None:
         self.running = True
@@ -16,8 +19,19 @@ class FakeCodexClient:
     async def stop(self) -> None:
         self.running = False
 
-    async def create_thread(self, workspace=None) -> str:
-        return "test-thread"
+    async def create_thread(
+        self,
+        workspace: Path | None = None,
+        *,
+        cwd: Path | None = None,
+        shared_roots: list[Path] | None = None,
+    ) -> str:
+        self.threads_created += 1
+        return (
+            "test-thread"
+            if self.threads_created == 1
+            else f"test-thread-{self.threads_created}"
+        )
 
     async def request(
         self,
@@ -28,7 +42,13 @@ class FakeCodexClient:
         return {"data": [], "nextCursor": None}
 
     async def chat(
-        self, message: str, thread_id: str | None, workspace=None
+        self,
+        message: str,
+        thread_id: str | None,
+        workspace: Path | None = None,
+        *,
+        cwd: Path | None = None,
+        shared_roots: list[Path] | None = None,
     ) -> AsyncIterator[CodexEvent]:
         yield {
             "type": "meta",
@@ -50,3 +70,6 @@ class FakeCodexClient:
             "platform": "macos",
             "binary": "/test/codex",
         }
+
+    def runtime_signature(self) -> str:
+        return self.runtime_signature_value

@@ -3,16 +3,21 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from app.services.codex_app_server import (
+from app.adapters.codex.app_server import (
     CodexAppServerClient,
     _subprocess_startup_options,
 )
+from app.adapters.codex.runtime import codex_runtime_signature
 
 
 def test_subprocess_startup_hides_windows_console(monkeypatch) -> None:
-    monkeypatch.setattr("app.services.codex_app_server.os.name", "nt")
     monkeypatch.setattr(
-        "app.services.codex_app_server.subprocess.CREATE_NO_WINDOW",
+        "app.adapters.codex.app_server.os.name",
+        "nt",
+    )
+    monkeypatch.setattr(
+        "app.adapters.codex.app_server."
+        "subprocess.CREATE_NO_WINDOW",
         0x08000000,
         raising=False,
     )
@@ -21,7 +26,10 @@ def test_subprocess_startup_hides_windows_console(monkeypatch) -> None:
 
 
 def test_subprocess_startup_options_are_empty_off_windows(monkeypatch) -> None:
-    monkeypatch.setattr("app.services.codex_app_server.os.name", "posix")
+    monkeypatch.setattr(
+        "app.adapters.codex.app_server.os.name",
+        "posix",
+    )
 
     assert _subprocess_startup_options() == {}
 
@@ -40,14 +48,18 @@ def test_start_reports_provider_authentication_requirements(
 ) -> None:
     binary = tmp_path / "codex.exe"
     binary.touch()
-    (tmp_path / "codex-code-mode-host").touch()
+    (tmp_path / "codex-code-mode-host.exe").touch()
     client = CodexAppServerClient(
         binary, tmp_path / "workspace", tmp_path / "protocol.log", protocol_logging_enabled=False
     )
     process = MagicMock(returncode=None)
     process.wait = AsyncMock()
     spawn = AsyncMock(return_value=process)
-    monkeypatch.setattr("app.services.codex_app_server.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr(
+        "app.adapters.codex.app_server."
+        "asyncio.create_subprocess_exec",
+        spawn,
+    )
     monkeypatch.setattr(client, "_read_stdout", AsyncMock())
     monkeypatch.setattr(client, "_read_stderr", AsyncMock())
     monkeypatch.setattr(client, "notify", AsyncMock())
@@ -75,7 +87,7 @@ def test_start_reports_provider_authentication_requirements(
     asyncio.run(run())
 
 
-def test_create_thread_is_ephemeral(monkeypatch, tmp_path) -> None:
+def test_create_thread_uses_project_workspace(monkeypatch, tmp_path) -> None:
     client = CodexAppServerClient(
         tmp_path / "codex",
         tmp_path / "workspace",
@@ -89,11 +101,11 @@ def test_create_thread_is_ephemeral(monkeypatch, tmp_path) -> None:
 
     assert thread_id == "web-thread"
     params = request.await_args.args[1]
-    assert params["ephemeral"] is True
+    assert params["ephemeral"] is False
     assert params["cwd"] == str(tmp_path / "project")
 
 
-def test_chat_replaces_thread_not_loaded_after_restart(monkeypatch, tmp_path) -> None:
+def test_chat_resumes_thread_not_loaded_after_restart(monkeypatch, tmp_path) -> None:
     client = CodexAppServerClient(
         tmp_path / "codex",
         tmp_path / "workspace",
@@ -101,20 +113,27 @@ def test_chat_replaces_thread_not_loaded_after_restart(monkeypatch, tmp_path) ->
         protocol_logging_enabled=False,
     )
     monkeypatch.setattr(client, "start", AsyncMock())
-    monkeypatch.setattr(client, "create_thread", AsyncMock(return_value="fresh-thread"))
-    request = AsyncMock(return_value={"turn": {"id": "turn-1"}})
+    create_thread = AsyncMock(return_value="fresh-thread")
+    monkeypatch.setattr(client, "create_thread", create_thread)
+    request = AsyncMock(
+        side_effect=[
+            {"thread": {"id": "stale-thread"}},
+            {"turn": {"id": "turn-1"}},
+        ]
+    )
     monkeypatch.setattr(client, "request", request)
 
     async def run() -> None:
         iterator = client.chat("hello", "stale-thread", tmp_path / "project")
         event = await anext(iterator)
-        assert event["threadId"] == "fresh-thread"
+        assert event["threadId"] == "stale-thread"
         await iterator.aclose()
 
     asyncio.run(run())
-    client.create_thread.assert_awaited_once_with(tmp_path / "project")
-    assert request.await_args.args[0] == "turn/start"
-    params = request.await_args.args[1]
+    create_thread.assert_not_awaited()
+    assert request.await_args_list[0].args[0] == "thread/resume"
+    assert request.await_args_list[1].args[0] == "turn/start"
+    params = request.await_args_list[1].args[1]
     assert params["cwd"] == str((tmp_path / "project").resolve())
     assert params["sandboxPolicy"] == {
         "type": "workspaceWrite",
@@ -137,3 +156,69 @@ def test_start_fails_with_actionable_error_when_host_is_missing(tmp_path) -> Non
 
     with pytest.raises(Exception, match="codex-code-mode-host"):
         asyncio.run(client.start())
+
+
+def test_runtime_signature_changes_when_model_configuration_changes(tmp_path) -> None:
+    config = tmp_path / "config.toml"
+    catalog = tmp_path / "models.json"
+    config.write_text(
+        'model = "model-a"\nmodel_catalog_json = "models.json"\n',
+        encoding="utf-8",
+    )
+    catalog.write_text('{"models":[{"slug":"model-a"}]}', encoding="utf-8")
+    first = codex_runtime_signature(tmp_path)
+
+    config.write_text(
+        'model = "model-b"\nmodel_catalog_json = "models.json"\n',
+        encoding="utf-8",
+    )
+    second = codex_runtime_signature(tmp_path)
+
+    assert first != second
+
+
+def test_start_restarts_app_server_when_runtime_signature_changes(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    binary = tmp_path / "codex.exe"
+    binary.touch()
+    (tmp_path / "codex-code-mode-host.exe").touch()
+    client = CodexAppServerClient(
+        binary,
+        tmp_path / "workspace",
+        tmp_path / "protocol.log",
+        protocol_logging_enabled=False,
+    )
+    client.process = MagicMock(returncode=None)
+    client._runtime_signature = "old-runtime"
+    monkeypatch.setattr(client, "runtime_signature", lambda: "new-runtime")
+
+    process = MagicMock(returncode=None)
+    process.wait = AsyncMock()
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(
+        "app.adapters.codex.app_server.asyncio.create_subprocess_exec",
+        spawn,
+    )
+    stop = AsyncMock(side_effect=lambda: setattr(client, "process", None))
+    monkeypatch.setattr(client, "stop", stop)
+    monkeypatch.setattr(client, "_read_stdout", AsyncMock())
+    monkeypatch.setattr(client, "_read_stderr", AsyncMock())
+    monkeypatch.setattr(client, "notify", AsyncMock())
+    monkeypatch.setattr(
+        client,
+        "request",
+        AsyncMock(
+            side_effect=[
+                {"userAgent": "codex-test"},
+                {"account": None, "requiresOpenaiAuth": False},
+            ]
+        ),
+    )
+
+    asyncio.run(client.start())
+
+    stop.assert_awaited_once()
+    spawn.assert_awaited_once()
+    assert client._runtime_signature == "new-runtime"
